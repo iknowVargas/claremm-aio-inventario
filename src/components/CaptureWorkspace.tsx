@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eye,
+  FileSpreadsheet,
   Image as ImageIcon,
   Layers,
   Minus,
@@ -17,10 +19,15 @@ import {
   Zap,
 } from 'lucide-react';
 import { KNOWN_COLORS } from '../data/aioCatalog';
+import { buildConsolidationKey } from '../engine/consolidator';
 import { matchLineaAndCorrida } from '../engine/lineaMatcher';
 import { buildPhotoFilename, normalizeUpper, parseTagText } from '../engine/tagParser';
 import { compressImageToJpgUnder100KB } from '../services/imageCompressor';
-import { detectBarcodeFromImage, recognizeTagTextLocal } from '../services/scannerService';
+import {
+  detectBarcodeFromImage,
+  extractTagStructuredLocal,
+  type TagExtractionOutcome,
+} from '../services/scannerService';
 import {
   getSessionBarcodeTemplate,
   setSessionBarcodeTemplate,
@@ -121,6 +128,8 @@ export function CaptureWorkspace({
   });
   const [rawOcrText, setRawOcrText] = useState('');
   const [showRawOcr, setShowRawOcr] = useState(false);
+  const [lastExtraction, setLastExtraction] = useState<TagExtractionOutcome | null>(null);
+  const [showAllExcelCols, setShowAllExcelCols] = useState(true);
   const [statusBanner, setStatusBanner] = useState<{
     type: 'success' | 'info' | 'warning' | 'error';
     text: string;
@@ -193,6 +202,108 @@ export function CaptureWorkspace({
     return matchResult.needsReview;
   }, [confirmedRuleId, matchResult.needsReview]);
 
+  // Live pre-save Excel row preview & consolidation check
+  const pendingExcelPreview = useMemo(() => {
+    const cleanEstilo = normalizeUpper(estilo);
+    const cleanColor = normalizeUpper(color);
+    const cleanPrice = Math.round(Number(precioVenta) || 0);
+    const cleanMarca = normalizeUpper(marca);
+    const cleanAcabado = normalizeUpper(materialAcabado || 'TEXTIL');
+    const rule = selectedCandidate?.rule ?? null;
+    const cleanSublinea = normalizeUpper(sublinea || rule?.sublineaHints[0] || 'PRENDA');
+    const cleanClasif = normalizeUpper(clasificacion || rule?.clasificacionDefault || 'DAMA');
+    const cleanDepto = normalizeUpper(
+      settings.departamentoDefault || rule?.departamentoDefault || 'CALZADO',
+    );
+    const linea = rule?.linea ?? '';
+    const corridaTallas = rule?.corridaText ?? '';
+    const mappedSizeColumn = selectedCandidate?.mappedSizeColumn ?? '1.0';
+    const qty = Math.max(1, Math.round(quantity));
+
+    const obsParts: string[] = [];
+    if (settings.observacionesDatePrefix.trim()) {
+      obsParts.push(settings.observacionesDatePrefix.trim());
+    }
+    if (notaManual.trim()) {
+      obsParts.push(normalizeUpper(notaManual));
+    }
+    if (selectedCandidate?.sizeNote) {
+      obsParts.push(selectedCandidate.sizeNote);
+    }
+    if (effectiveNeedsReview) {
+      obsParts.push('REVISAR LINEA');
+    }
+
+    const photoKey = cleanEstilo && cleanColor ? buildPhotoFilename(cleanEstilo, cleanColor) : '';
+    const canComputeConsolidation = Boolean(cleanEstilo && cleanColor && linea);
+    let existingRowPieces = 0;
+    let existingSameSizePieces = 0;
+    let existingRowCount = 0;
+
+    if (canComputeConsolidation) {
+      const targetKey = buildConsolidationKey({
+        estilo: cleanEstilo,
+        color: cleanColor,
+        linea,
+        corridaTallas,
+        precioVenta: cleanPrice,
+      });
+      for (const p of recentPieces) {
+        if (buildConsolidationKey(p) === targetKey) {
+          existingRowCount += 1;
+          existingRowPieces += p.quantity;
+          if (p.mappedSizeColumn === mappedSizeColumn) {
+            existingSameSizePieces += p.quantity;
+          }
+        }
+      }
+    }
+
+    return {
+      isReadyToSave: Boolean(cleanEstilo && cleanColor && rule),
+      estilo: cleanEstilo,
+      color: cleanColor,
+      precioVenta: cleanPrice,
+      marca: cleanMarca,
+      proveedor: cleanMarca,
+      temporada: normalizeUpper(settings.temporadaDefault),
+      sublinea: cleanSublinea,
+      departamento: cleanDepto,
+      clasificacion: cleanClasif,
+      linea,
+      corridaTallas,
+      materialAcabado: cleanAcabado,
+      catalogo: normalizeUpper(settings.catalogoDefault),
+      status: normalizeUpper(settings.statusDefault),
+      observaciones: obsParts.join(' | '),
+      costo: 0,
+      rawSize: normalizeUpper(rawSize || '1.0'),
+      mappedSizeColumn,
+      quantity: qty,
+      photoKey,
+      existingRowCount,
+      existingRowPieces,
+      existingSameSizePieces,
+      projectedRowTotal: existingRowPieces + qty,
+      projectedSizeTotal: existingSameSizePieces + qty,
+    };
+  }, [
+    estilo,
+    color,
+    precioVenta,
+    marca,
+    materialAcabado,
+    sublinea,
+    clasificacion,
+    notaManual,
+    rawSize,
+    quantity,
+    selectedCandidate,
+    effectiveNeedsReview,
+    settings,
+    recentPieces,
+  ]);
+
   // Recent distinct styles for 1-tap recall
   const recentStyles = useMemo(() => {
     const seen = new Set<string>();
@@ -259,13 +370,14 @@ export function CaptureWorkspace({
         }
       }
 
-      // 2. Run local OCR (no paid APIs, no quotas)
-      const text = await recognizeTagTextLocal(file, settings, (pct, msg) => {
+      // 2. Run dual-pass local OCR + fuzzy parser (no paid APIs, no quotas)
+      const outcome = await extractTagStructuredLocal(file, settings, (pct, msg) => {
         setOcrProgress({ active: true, pct, msg });
       });
-      setRawOcrText(text);
+      const { parsed } = outcome;
+      setLastExtraction(outcome);
+      setRawOcrText(parsed.rawText);
 
-      const parsed = parseTagText(text, settings);
       if (parsed.estilo) setEstilo(parsed.estilo);
       if (parsed.color) setColor(parsed.color);
       if (parsed.materialAcabado) setMaterialAcabado(parsed.materialAcabado);
@@ -274,14 +386,21 @@ export function CaptureWorkspace({
       if (parsed.precioVenta !== null) setPrecioVenta(String(parsed.precioVenta));
       if (parsed.observaciones) setNotaManual(parsed.observaciones);
       if (parsed.sublineaHint) setSublinea(parsed.sublineaHint);
+      if (parsed.clasificacionHint) setClasificacion(parsed.clasificacionHint);
       setConfirmedRuleId(null);
+
+      const passLabel = outcome.usedLanEndpoint
+        ? 'OCR LAN'
+        : outcome.passesUsed === 2
+          ? 'OCR dual (2 pasadas)'
+          : 'OCR local (1 pasada)';
 
       setStatusBanner({
         type: parsed.confidenceNotes.length === 0 ? 'success' : 'warning',
         text:
           parsed.confidenceNotes.length === 0
-            ? `Etiqueta leída: ${parsed.estilo} ${parsed.color} · Talla ${parsed.rawSize} · $${parsed.precioVenta}`
-            : `Lectura parcial: ${parsed.confidenceNotes.join(' · ')}. Revisa y completa en 1 toque.`,
+            ? `${passLabel}: ${parsed.estilo} ${parsed.color} · Talla ${parsed.rawSize} · $${parsed.precioVenta}. Revisa la Vista Previa Excel antes de guardar.`
+            : `${passLabel} parcial: ${parsed.confidenceNotes.join(' · ')}. Revisa los campos y la Vista Previa Excel.`,
       });
     } catch (err) {
       setStatusBanner({
@@ -300,6 +419,7 @@ export function CaptureWorkspace({
   function handleReparseRawText() {
     if (!rawOcrText.trim()) return;
     const parsed = parseTagText(rawOcrText, settings);
+    setLastExtraction({ parsed, passesUsed: 1, usedLanEndpoint: false });
     if (parsed.estilo) setEstilo(parsed.estilo);
     if (parsed.color) setColor(parsed.color);
     if (parsed.materialAcabado) setMaterialAcabado(parsed.materialAcabado);
@@ -308,6 +428,7 @@ export function CaptureWorkspace({
     if (parsed.precioVenta !== null) setPrecioVenta(String(parsed.precioVenta));
     if (parsed.observaciones) setNotaManual(parsed.observaciones);
     if (parsed.sublineaHint) setSublinea(parsed.sublineaHint);
+    if (parsed.clasificacionHint) setClasificacion(parsed.clasificacionHint);
     setConfirmedRuleId(null);
   }
 
@@ -387,6 +508,7 @@ export function CaptureWorkspace({
       setNotaManual('');
       setConfirmedRuleId(null);
       setRawOcrText('');
+      setLastExtraction(null);
     }
     setRawSize('');
     setQuantity(1);
@@ -562,6 +684,63 @@ export function CaptureWorkspace({
                 className="h-full rounded-full bg-sky-600 transition-all duration-200"
                 style={{ width: `${ocrProgress.pct}%` }}
               />
+            </div>
+          </div>
+        )}
+
+        {lastExtraction && (
+          <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50/80 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
+              <span>
+                Diagnóstico de extracción (
+                {lastExtraction.usedLanEndpoint
+                  ? 'OCR Red Local'
+                  : lastExtraction.passesUsed === 2
+                    ? '2 pasadas: Auto-Contraste + Binarizado Otsu'
+                    : '1 pasada: Auto-Contraste + Nitidez'}
+                )
+              </span>
+              {lastExtraction.parsed.matchedTopLine && (
+                <span className="truncate font-mono text-[10px] font-semibold text-slate-500">
+                  Línea superior: &ldquo;{lastExtraction.parsed.matchedTopLine}&rdquo;
+                </span>
+              )}
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+              {(
+                [
+                  ['Estilo', lastExtraction.parsed.estilo, lastExtraction.parsed.fieldConfidence.estilo],
+                  ['Color', lastExtraction.parsed.color, lastExtraction.parsed.fieldConfidence.color],
+                  [
+                    'Acabado',
+                    lastExtraction.parsed.materialAcabado,
+                    lastExtraction.parsed.fieldConfidence.materialAcabado,
+                  ],
+                  ['Marca', lastExtraction.parsed.marca, lastExtraction.parsed.fieldConfidence.marca],
+                  ['Talla', lastExtraction.parsed.rawSize, lastExtraction.parsed.fieldConfidence.rawSize],
+                  [
+                    'Precio',
+                    lastExtraction.parsed.precioVenta !== null
+                      ? `$${lastExtraction.parsed.precioVenta}`
+                      : '',
+                    lastExtraction.parsed.fieldConfidence.precioVenta,
+                  ],
+                ] as const
+              ).map(([label, val, conf]) => (
+                <span
+                  key={label}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                    conf === 'high'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : conf === 'medium'
+                        ? 'border-sky-200 bg-sky-50 text-sky-800'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  <span className="opacity-70">{label}:</span>
+                  <span>{val || '—'}</span>
+                </span>
+              ))}
             </div>
           </div>
         )}
@@ -1096,6 +1275,159 @@ export function CaptureWorkspace({
           </section>
         </div>
       </div>
+
+      {/* 4. Pre-Save Excel Row Preview */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+            <h2 className="text-sm font-bold tracking-wide text-slate-800 uppercase">
+              4. Vista Previa en Excel (&ldquo;Inventario Calzado&rdquo;) — Antes de Guardar
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingExcelPreview.isReadyToSave ? (
+              pendingExcelPreview.existingRowCount > 0 ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2.5 py-0.5 text-xs font-bold text-sky-900">
+                  Consolidará en fila existente (+{pendingExcelPreview.quantity} →{' '}
+                  {pendingExcelPreview.projectedRowTotal} pzas totales)
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-900">
+                  Creará 1 fila nueva en Excel ({pendingExcelPreview.quantity} pzas)
+                </span>
+              )
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-900">
+                Falta Estilo o Color para completar fila
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowAllExcelCols((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {showAllExcelCols ? 'Vista compacta' : 'Ver todas las columnas'}
+            </button>
+          </div>
+        </div>
+
+        {/* Horizontal Excel-style row preview (A..BU) */}
+        <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200">
+          <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+            <thead className="bg-slate-900 text-[11px] text-white">
+              <tr>
+                <th className="px-2.5 py-2">A: Estilo</th>
+                <th className="px-2.5 py-2">B: Color</th>
+                <th className="px-2.5 py-2">C: Precio</th>
+                <th className="px-2.5 py-2">D: Marca</th>
+                {showAllExcelCols && <th className="px-2.5 py-2">E: Proveedor</th>}
+                {showAllExcelCols && <th className="px-2.5 py-2">F: Temporada</th>}
+                <th className="px-2.5 py-2">G: Sublinea</th>
+                {showAllExcelCols && <th className="px-2.5 py-2">H: Depto</th>}
+                <th className="px-2.5 py-2">I: Clasif</th>
+                <th className="px-2.5 py-2">J: Linea (AIO)</th>
+                <th className="px-2.5 py-2">K: Corrida</th>
+                <th className="px-2.5 py-2">L: Material</th>
+                {showAllExcelCols && <th className="px-2.5 py-2">Q: Catálogo</th>}
+                {showAllExcelCols && <th className="px-2.5 py-2">R: Status</th>}
+                <th className="px-2.5 py-2">S: Observaciones</th>
+                {showAllExcelCols && <th className="px-2.5 py-2">T: Costo</th>}
+                <th className="bg-sky-900 px-2.5 py-2 text-center">
+                  Col Talla ({pendingExcelPreview.mappedSizeColumn})
+                </th>
+                <th className="bg-emerald-900 px-2.5 py-2 text-center">
+                  BU: Total (=SUM)
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                className={
+                  pendingExcelPreview.isReadyToSave
+                    ? 'bg-emerald-50/40 font-semibold text-slate-900'
+                    : 'bg-amber-50/40 text-slate-500'
+                }
+              >
+                <td className="px-2.5 py-2 font-extrabold">
+                  {pendingExcelPreview.estilo || '—'}
+                </td>
+                <td className="px-2.5 py-2 font-bold">
+                  {pendingExcelPreview.color || '—'}
+                </td>
+                <td className="px-2.5 py-2 font-bold">
+                  ${pendingExcelPreview.precioVenta.toLocaleString('es-MX')}
+                </td>
+                <td className="px-2.5 py-2">{pendingExcelPreview.marca || '—'}</td>
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2">{pendingExcelPreview.proveedor || '—'}</td>
+                )}
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2">{pendingExcelPreview.temporada}</td>
+                )}
+                <td className="px-2.5 py-2">{pendingExcelPreview.sublinea || '—'}</td>
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2">{pendingExcelPreview.departamento}</td>
+                )}
+                <td className="px-2.5 py-2">{pendingExcelPreview.clasificacion}</td>
+                <td className="px-2.5 py-2 font-bold text-slate-900">
+                  {pendingExcelPreview.linea || '—'}
+                </td>
+                <td className="px-2.5 py-2 font-mono text-[11px]">
+                  {pendingExcelPreview.corridaTallas || '—'}
+                </td>
+                <td className="px-2.5 py-2">{pendingExcelPreview.materialAcabado}</td>
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2">{pendingExcelPreview.catalogo}</td>
+                )}
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2">{pendingExcelPreview.status}</td>
+                )}
+                <td className="px-2.5 py-2 text-[11px]">
+                  {pendingExcelPreview.observaciones || '—'}
+                </td>
+                {showAllExcelCols && (
+                  <td className="px-2.5 py-2 text-center">{pendingExcelPreview.costo}</td>
+                )}
+                <td className="bg-sky-50 px-2.5 py-2 text-center font-extrabold text-sky-900">
+                  +{pendingExcelPreview.quantity}
+                  {pendingExcelPreview.existingSameSizePieces > 0 && (
+                    <span className="block text-[10px] font-semibold text-sky-700">
+                      (acum: {pendingExcelPreview.projectedSizeTotal})
+                    </span>
+                  )}
+                </td>
+                <td className="bg-emerald-50 px-2.5 py-2 text-center font-extrabold text-emerald-900">
+                  {pendingExcelPreview.projectedRowTotal}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+          <span>
+            Archivo foto asociado:{' '}
+            <strong className="font-mono text-slate-800">
+              {pendingExcelPreview.photoKey || '<ESTILO>-<COLOR>.jpg'}
+            </strong>{' '}
+            {existingPhoto ? (
+              <span className="font-bold text-emerald-700">
+                (Lista: {(existingPhoto.sizeBytes / 1024).toFixed(1)} KB ✓)
+              </span>
+            ) : (
+              <span className="font-semibold text-amber-700">(Pendiente de foto .jpg)</span>
+            )}
+          </span>
+          <span>
+            Columnas vacías en plantilla (M..P: Suela/Plantillas/Tacón/Forro) quedan limpias para
+            ropa/accesorios.
+          </span>
+        </div>
+      </section>
 
       {/* Sticky Bottom Save Action */}
       <div className="fixed right-0 bottom-16 left-0 z-30 border-t border-slate-200 bg-white/95 px-4 py-2.5 backdrop-blur md:bottom-0 md:pl-64">

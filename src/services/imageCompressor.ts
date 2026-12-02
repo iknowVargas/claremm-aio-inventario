@@ -154,45 +154,160 @@ export async function compressImageToJpgUnder100KB(
   }
 }
 
+function buildScaledGrayscaleCanvas(
+  loaded: { source: ImageBitmap | HTMLImageElement; width: number; height: number },
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; lum: Uint8Array; w: number; h: number } | null {
+  const maxDim = 1700;
+  const minDim = 1000;
+  const largest = Math.max(loaded.width, loaded.height);
+  let scale = 1;
+  if (largest > maxDim) scale = maxDim / largest;
+  else if (largest < minDim) scale = minDim / largest;
+
+  const w = Math.max(1, Math.round(loaded.width * scale));
+  const h = Math.max(1, Math.round(loaded.height * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.drawImage(loaded.source, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+  const pixelCount = w * h;
+  const lum = new Uint8Array(pixelCount);
+  const hist = new Uint32Array(256);
+
+  for (let p = 0, i = 0; p < pixelCount; p++, i += 4) {
+    const l = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    lum[p] = l;
+    hist[l]++;
+  }
+
+  // Percentile auto-levels (2nd..98th percentile) to handle dim or washed-out hangtags
+  const lowCut = Math.floor(pixelCount * 0.02);
+  const highCut = Math.floor(pixelCount * 0.98);
+  let cum = 0;
+  let minL = 0;
+  let maxL = 255;
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum >= lowCut) {
+      minL = v;
+      break;
+    }
+  }
+  cum = 0;
+  for (let v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum >= highCut) {
+      maxL = v;
+      break;
+    }
+  }
+
+  const span = Math.max(16, maxL - minL);
+  for (let p = 0; p < pixelCount; p++) {
+    const stretched = ((lum[p] - minL) * 255) / span;
+    lum[p] = Math.max(0, Math.min(255, Math.round(stretched)));
+  }
+
+  return { canvas, ctx, lum, w, h };
+}
+
 /**
- * Enhances hangtag photo (upscale if small, grayscale + contrast stretch)
+ * Enhances hangtag photo (upscale if small, percentile contrast stretch + sharpen)
  * to improve local Tesseract OCR recognition on retail price/style tags.
  */
 export async function preprocessTagImageForOcr(input: Blob | File): Promise<Blob> {
   const loaded = await loadImageSource(input);
   try {
-    const maxDim = 1600;
-    const minDim = 900;
-    const largest = Math.max(loaded.width, loaded.height);
-    let scale = 1;
-    if (largest > maxDim) scale = maxDim / largest;
-    else if (largest < minDim) scale = minDim / largest;
+    const base = buildScaledGrayscaleCanvas(loaded);
+    if (!base) return input;
 
-    const w = Math.max(1, Math.round(loaded.width * scale));
-    const h = Math.max(1, Math.round(loaded.height * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return input;
-
-    ctx.drawImage(loaded.source, 0, 0, w, h);
+    const { canvas, ctx, lum, w, h } = base;
     const imgData = ctx.getImageData(0, 0, w, h);
     const data = imgData.data;
 
-    // Grayscale + moderate contrast boost (1.45x around midpoint 128)
-    const contrast = 1.45;
-    for (let i = 0; i < data.length; i += 4) {
-      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      const boosted = Math.max(0, Math.min(255, (lum - 128) * contrast + 128));
-      data[i] = boosted;
-      data[i + 1] = boosted;
-      data[i + 2] = boosted;
+    // 3x3 sharpening kernel: [0,-1,0, -1,5,-1, 0,-1,0] blended 50% with stretched lum
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        let val = lum[idx];
+        if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+          const sharp =
+            5 * lum[idx] -
+            lum[idx - 1] -
+            lum[idx + 1] -
+            lum[idx - w] -
+            lum[idx + w];
+          val = Math.max(0, Math.min(255, Math.round(0.5 * lum[idx] + 0.5 * sharp)));
+        }
+        const o = idx * 4;
+        data[o] = val;
+        data[o + 1] = val;
+        data[o + 2] = val;
+      }
     }
 
     ctx.putImageData(imgData, 0, 0);
-    return await canvasToJpegBlob(canvas, 0.92);
+    return await canvasToJpegBlob(canvas, 0.94);
+  } finally {
+    loaded.cleanup();
+  }
+}
+
+/**
+ * Produces an Otsu-thresholded black-text-on-white image for a second OCR pass
+ * when shadows or low-contrast thermal ink confuse Pass 1.
+ */
+export async function preprocessTagImageAdaptiveBinary(input: Blob | File): Promise<Blob> {
+  const loaded = await loadImageSource(input);
+  try {
+    const base = buildScaledGrayscaleCanvas(loaded);
+    if (!base) return input;
+
+    const { canvas, ctx, lum, w, h } = base;
+    const pixelCount = w * h;
+    const hist = new Uint32Array(256);
+    for (let p = 0; p < pixelCount; p++) hist[lum[p]]++;
+
+    // Otsu global threshold on contrast-stretched luminance
+    let sum = 0;
+    for (let t = 0; t < 256; t++) sum += t * hist[t];
+    let sumB = 0;
+    let wB = 0;
+    let maxVar = 0;
+    let threshold = 128;
+
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t];
+      if (wB === 0) continue;
+      const wF = pixelCount - wB;
+      if (wF === 0) break;
+      sumB += t * hist[t];
+      const mB = sumB / wB;
+      const mF = (sum - sumB) / wF;
+      const between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > maxVar) {
+        maxVar = between;
+        threshold = t;
+      }
+    }
+
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+    for (let p = 0, i = 0; p < pixelCount; p++, i += 4) {
+      const bin = lum[p] >= threshold ? 255 : 0;
+      data[i] = bin;
+      data[i + 1] = bin;
+      data[i + 2] = bin;
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return await canvasToJpegBlob(canvas, 0.95);
   } finally {
     loaded.cleanup();
   }

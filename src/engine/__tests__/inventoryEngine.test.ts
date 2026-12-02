@@ -12,7 +12,7 @@ import {
 import { EXCEL_HEADERS, SIZE_COLUMNS, type CapturedPiece } from '../../types/inventory';
 import { consolidatePieces } from '../consolidator';
 import { matchLineaAndCorrida } from '../lineaMatcher';
-import { buildPhotoFilename, parseTagText, parseTopTagLine } from '../tagParser';
+import { buildPhotoFilename, mergeParsedTagResults, parseTagText, parseTopTagLine } from '../tagParser';
 
 describe('Tag Parser & Filename Builder', () => {
   it('separates combined top lines <ESTILO> <COLOR> <ACABADO><MARCA>', () => {
@@ -50,6 +50,43 @@ describe('Tag Parser & Filename Builder', () => {
   it('builds strict <ESTILO>-<COLOR>.jpg filenames without invalid characters', () => {
     expect(buildPhotoFilename('221750/A', 'NEGRO CAFE')).toBe('221750A-NEGRO_CAFE.jpg');
     expect(buildPhotoFilename('LIBETY', 'GRIS')).toBe('LIBETY-GRIS.jpg');
+  });
+
+  it('recovers noisy OCR substitutions in color, material, price, and size', () => {
+    const noisy = parseTagText(
+      'LIBETY GR1S TEXT1LOCMI\nTALLA: 40.O\nS1,999.0\nBLUSA DAMA\nC2',
+      DEFAULT_APP_SETTINGS,
+    );
+    expect(noisy.estilo).toBe('LIBETY');
+    expect(noisy.color).toBe('GRIS');
+    expect(noisy.materialAcabado).toBe('TEXTIL');
+    expect(noisy.marca).toBe('OCMI');
+    expect(noisy.rawSize).toBe('40.0');
+    expect(noisy.precioVenta).toBe(1999);
+    expect(noisy.sublineaHint).toBe('BLUSA');
+    expect(noisy.clasificacionHint).toBe('DAMA');
+    expect(noisy.observaciones).toBe('C2');
+
+    const glued = parseTopTagLine('221750 BLANCOTEXTILCHATRE', DEFAULT_APP_SETTINGS);
+    expect(glued).toEqual({
+      estilo: '221750',
+      color: 'BLANCO',
+      materialAcabado: 'TEXTIL',
+      marca: 'CHATRE',
+    });
+  });
+
+  it('merges dual-pass OCR outputs keeping highest confidence fields', () => {
+    const pass1 = parseTagText('LIBETY GRIS TEXTILOCMI', DEFAULT_APP_SETTINGS);
+    const pass2 = parseTagText('TALLA: 48\n$1999.0\nC2', DEFAULT_APP_SETTINGS);
+    const merged = mergeParsedTagResults(pass1, pass2);
+    expect(merged.estilo).toBe('LIBETY');
+    expect(merged.color).toBe('GRIS');
+    expect(merged.materialAcabado).toBe('TEXTIL');
+    expect(merged.marca).toBe('OCMI');
+    expect(merged.rawSize).toBe('48');
+    expect(merged.precioVenta).toBe(1999);
+    expect(merged.observaciones).toBe('C2');
   });
 });
 

@@ -1,5 +1,5 @@
 import { KNOWN_COLORS } from '../data/aioCatalog';
-import type { AppSettings, ParsedTagData } from '../types/inventory';
+import type { AppSettings, FieldConfidence, ParsedTagData } from '../types/inventory';
 
 export function normalizeUpper(value: string): string {
   return value
@@ -9,7 +9,6 @@ export function normalizeUpper(value: string): string {
 }
 
 export function stripAccentsExceptEnie(value: string): string {
-  // Keep Ñ/ñ intact while normalizing ÁÉÍÓÚÜ to AEIOUU for resilient matching
   return value
     .replace(/[ÁÀÄÂ]/g, 'A')
     .replace(/[ÉÈËÊ]/g, 'E')
@@ -41,9 +40,77 @@ export function buildPhotoFilename(estilo: string, color: string): string {
   return `${e}-${c}.jpg`;
 }
 
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
 /**
- * Splits a combined token like "TEXTILOCMI", "TEXTILCHATRE", or "PIELFLEXI"
- * into materialAcabado and marca using known dictionaries.
+ * Repairs common OCR digit/letter substitutions inside numeric strings (prices, sizes).
+ */
+export function repairNumericOcrToken(token: string): string {
+  return token
+    .replace(/[OoQD]/g, '0')
+    .replace(/[Il|!]/g, '1')
+    .replace(/[Zz]/g, '2')
+    .replace(/B/g, '8')
+    .replace(/,/g, '.');
+}
+
+/**
+ * Repairs common OCR substitutions inside alphabetic words (colors, materials).
+ */
+function repairWordOcrNoise(word: string): string {
+  return stripAccentsExceptEnie(normalizeUpper(word))
+    .replace(/0/g, 'O')
+    .replace(/1/g, 'I')
+    .replace(/3/g, 'E')
+    .replace(/5/g, 'S')
+    .replace(/8/g, 'B')
+    .replace(/[^A-ZÑ´']/g, '');
+}
+
+function fuzzyMatchDictionary(token: string, candidates: string[], maxDist = 1): string | null {
+  const clean = repairWordOcrNoise(token);
+  if (!clean || clean.length < 3) return null;
+
+  for (const cand of candidates) {
+    const cClean = stripAccentsExceptEnie(normalizeUpper(cand)).replace(/[^A-ZÑ´']/g, '');
+    if (clean === cClean) return normalizeUpper(cand);
+  }
+
+  let best: string | null = null;
+  let bestDist = maxDist + 1;
+  for (const cand of candidates) {
+    const cClean = stripAccentsExceptEnie(normalizeUpper(cand)).replace(/[^A-ZÑ´']/g, '');
+    if (Math.abs(clean.length - cClean.length) > maxDist) continue;
+    const allowed = cClean.length >= 6 ? Math.min(2, maxDist + 1) : maxDist;
+    const dist = levenshtein(clean, cClean);
+    if (dist <= allowed && dist < bestDist) {
+      bestDist = dist;
+      best = normalizeUpper(cand);
+    }
+  }
+  return best;
+}
+
+/**
+ * Splits a combined token like "TEXTILOCMI", "TEXTILCHATRE", "TEXT1LOCMI", or "PIELFLEXI"
+ * into materialAcabado and marca using known dictionaries + fuzzy OCR repair.
  */
 export function splitAcabadoMarca(
   token: string,
@@ -58,17 +125,41 @@ export function splitAcabadoMarca(
 
   // 1. Exact material prefix match (e.g., TEXTIL + OCMI, TEXTIL + CHATRE)
   for (const mat of sortedMaterials) {
-    const cleanMat = normalizeUpper(mat);
+    const cleanMat = normalizeUpper(mat).replace(/[^A-Z0-9Ñ]/g, '');
     if (upper === cleanMat) {
       return { materialAcabado: cleanMat, marca: '' };
     }
     if (upper.startsWith(cleanMat) && upper.length > cleanMat.length) {
       const rest = upper.slice(cleanMat.length);
-      return { materialAcabado: cleanMat, marca: rest };
+      const matchedBrand = fuzzyMatchDictionary(rest, sortedBrands, 1);
+      return { materialAcabado: cleanMat, marca: matchedBrand ?? rest };
     }
   }
 
-  // 2. Known brand suffix match (e.g., ... + OCMI, ... + FLEXI)
+  // 2. Fuzzy material prefix match (e.g. "TEXT1LOCMI", "T3XTILCHATRE", "TEXILOCMI")
+  const alphaToken = repairWordOcrNoise(upper);
+  for (const mat of sortedMaterials) {
+    const cleanMat = stripAccentsExceptEnie(normalizeUpper(mat)).replace(/[^A-ZÑ]/g, '');
+    if (cleanMat.length < 4) continue;
+    if (alphaToken.startsWith(cleanMat) && alphaToken.length > cleanMat.length) {
+      const rest = alphaToken.slice(cleanMat.length);
+      const matchedBrand = fuzzyMatchDictionary(rest, sortedBrands, 1);
+      return { materialAcabado: cleanMat, marca: matchedBrand ?? rest };
+    }
+    // Check prefix edit distance <= 1 for OCR-dropped or substituted letters in material
+    for (const prefixLen of [cleanMat.length - 1, cleanMat.length, cleanMat.length + 1]) {
+      if (prefixLen >= 4 && alphaToken.length > prefixLen) {
+        const prefix = alphaToken.slice(0, prefixLen);
+        if (levenshtein(prefix, cleanMat) <= 1) {
+          const rest = alphaToken.slice(prefixLen);
+          const matchedBrand = fuzzyMatchDictionary(rest, sortedBrands, 1);
+          return { materialAcabado: cleanMat, marca: matchedBrand ?? rest };
+        }
+      }
+    }
+  }
+
+  // 3. Known brand suffix match (e.g., ... + OCMI, ... + FLEXI)
   for (const brand of sortedBrands) {
     const cleanBrand = normalizeUpper(brand).replace(/[^A-Z0-9Ñ´']/g, '');
     if (upper === cleanBrand) {
@@ -76,14 +167,15 @@ export function splitAcabadoMarca(
     }
     if (upper.endsWith(cleanBrand) && upper.length > cleanBrand.length) {
       const prefix = upper.slice(0, upper.length - cleanBrand.length);
-      return { materialAcabado: prefix, marca: normalizeUpper(brand) };
+      const fuzzyMat = fuzzyMatchDictionary(prefix, sortedMaterials, 1);
+      return { materialAcabado: fuzzyMat ?? prefix, marca: normalizeUpper(brand) };
     }
   }
 
-  // 3. Fuzzy OCR correction for common prefixes like "TEXT1L" -> "TEXTIL"
-  const ocrTextil = upper.match(/^T[E3]XT[I1L]L(.+)$/);
-  if (ocrTextil) {
-    return { materialAcabado: 'TEXTIL', marca: ocrTextil[1] };
+  // 4. Direct fuzzy brand match when token is only brand
+  const fuzzyBrand = fuzzyMatchDictionary(upper, sortedBrands, 1);
+  if (fuzzyBrand) {
+    return { materialAcabado: '', marca: fuzzyBrand };
   }
 
   return { materialAcabado: '', marca: upper };
@@ -92,9 +184,7 @@ export function splitAcabadoMarca(
 /**
  * Parses a header line of format:
  *   "<ESTILO> <COLOR> <ACABADO><MARCA>"
- * Examples:
- *   "LIBETY GRIS TEXTILOCMI" -> estilo: LIBETY, color: GRIS, materialAcabado: TEXTIL, marca: OCMI
- *   "221750 BLANCO TEXTILCHATRE" -> estilo: 221750, color: BLANCO, materialAcabado: TEXTIL, marca: CHATRE
+ * Also handles OCR merged color+acabado (e.g. "GRISTEXTILOCMI") or noisy separators.
  */
 export function parseTopTagLine(
   line: string,
@@ -105,7 +195,11 @@ export function parseTopTagLine(
   materialAcabado: string;
   marca: string;
 } {
-  const cleanLine = normalizeUpper(line).replace(/[|•·]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanLine = normalizeUpper(line)
+    .replace(/[|•·~_=*]+/g, ' ')
+    .replace(/\s*-\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!cleanLine) {
     return { estilo: '', color: '', materialAcabado: '', marca: '' };
   }
@@ -118,9 +212,9 @@ export function parseTopTagLine(
   const estilo = tokens[0];
   const restTokens = tokens.slice(1);
   const restJoined = restTokens.join(' ');
-
-  // Match known multi-word or single-word colors at the start or inside restTokens
   const sortedColors = [...KNOWN_COLORS].sort((a, b) => b.length - a.length);
+
+  // 1. Exact multi-word or single-word color match
   for (const color of sortedColors) {
     const colorRegex = new RegExp(`^${color.replace(/\s+/g, '\\s+')}(?:\\s+(.*))?$`);
     const match = restJoined.match(colorRegex);
@@ -129,9 +223,8 @@ export function parseTopTagLine(
       if (!tail) {
         return { estilo, color, materialAcabado: '', marca: '' };
       }
-      const tailTokens = tail.split(' ');
+      const tailTokens = tail.split(' ').filter(Boolean);
       if (tailTokens.length >= 2) {
-        // Could be "TEXTIL OCMI" separated by space
         const firstCheck = splitAcabadoMarca(tailTokens[0], settings.knownMaterials, settings.knownBrands);
         if (firstCheck.materialAcabado && !firstCheck.marca) {
           return {
@@ -152,8 +245,47 @@ export function parseTopTagLine(
     }
   }
 
-  // Fallback if color wasn't in KNOWN_COLORS:
-  // assume token[1] is color, token[2..] is acabado+marca
+  // 2. Fuzzy color match on token[1] (e.g. "GR1S" -> "GRIS", "BLANC0" -> "BLANCO")
+  const fuzzyColor = fuzzyMatchDictionary(restTokens[0], sortedColors, 1);
+  if (fuzzyColor) {
+    const tail = restTokens.slice(1);
+    if (tail.length >= 2) {
+      const firstCheck = splitAcabadoMarca(tail[0], settings.knownMaterials, settings.knownBrands);
+      if (firstCheck.materialAcabado && !firstCheck.marca) {
+        return {
+          estilo,
+          color: fuzzyColor,
+          materialAcabado: firstCheck.materialAcabado,
+          marca: tail.slice(1).join(' '),
+        };
+      }
+    }
+    const split = splitAcabadoMarca(tail.join(''), settings.knownMaterials, settings.knownBrands);
+    return {
+      estilo,
+      color: fuzzyColor,
+      materialAcabado: split.materialAcabado,
+      marca: split.marca,
+    };
+  }
+
+  // 3. Check if OCR concatenated color + acabado (e.g. "GRISTEXTILOCMI")
+  const compactRest = restTokens.join('');
+  for (const color of sortedColors) {
+    const cClean = color.replace(/\s+/g, '');
+    if (compactRest.startsWith(cClean) && compactRest.length > cClean.length + 2) {
+      const tail = compactRest.slice(cClean.length);
+      const split = splitAcabadoMarca(tail, settings.knownMaterials, settings.knownBrands);
+      return {
+        estilo,
+        color,
+        materialAcabado: split.materialAcabado,
+        marca: split.marca,
+      };
+    }
+  }
+
+  // 4. Fallback: token[1] as color, rest as acabado+marca
   const color = restTokens[0] ?? '';
   const tail = restTokens.slice(1);
   if (tail.length >= 2) {
@@ -177,21 +309,43 @@ export function parseTopTagLine(
 }
 
 export function extractPrice(text: string): number | null {
-  // Match prices like $1999.0, $1,999.00, $ 599, MXN 899.00
-  const dollarMatches = [...text.matchAll(/\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{2,6})(?:\.([0-9]{1,2}))?/g)];
-  if (dollarMatches.length > 0) {
-    const m = dollarMatches[0];
-    const whole = m[1].replace(/,/g, '');
-    const dec = m[2] ? `.${m[2]}` : '';
-    const parsed = Math.round(Number(`${whole}${dec}`));
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  const upper = normalizeUpper(text);
+
+  // 1. Explicit currency symbol ($ or OCR-confused S/§ before digits like S1999.0 or $ 1,999.00)
+  const currencyMatches = [
+    ...upper.matchAll(/(?:\$|§|(?:^|\s)S(?=[0-9]))\s*([0-9OIl,.\s]{2,10})/gm),
+  ];
+  for (const m of currencyMatches) {
+    const withoutThousands = m[1].replace(/\s+/g, '').replace(/,(?=[0-9OIl]{3}(?:\D|$))/g, '');
+    const repaired = repairNumericOcrToken(withoutThousands);
+    const numMatch = repaired.match(/^([0-9]{2,6})(?:\.([0-9]{1,2}))?/);
+    if (numMatch) {
+      const val = Math.round(Number(`${numMatch[1]}${numMatch[2] ? `.${numMatch[2]}` : ''}`));
+      if (Number.isFinite(val) && val >= 20 && val <= 50000) return val;
+    }
   }
 
-  // Fallback: line starting with PRECIO or PVP
-  const labelMatch = text.match(/(?:PRECIO|P\.?V\.?P\.?|VENTA)\s*:?\s*\$?\s*([0-9]{2,6})(?:\.[0-9]{1,2})?/i);
+  // 2. Explicit PRECIO / PVP label
+  const labelMatch = upper.match(
+    /(?:PRECIO|P\.?V\.?P\.?|VENTA)\s*:?\s*\$?\s*([0-9OIl,]{2,7})(?:\.[0-9OIl]{1,2})?/,
+  );
   if (labelMatch) {
-    const parsed = Math.round(Number(labelMatch[1]));
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    const repaired = repairNumericOcrToken(labelMatch[1]).replace(/\./g, '');
+    const parsed = Math.round(Number(repaired));
+    if (Number.isFinite(parsed) && parsed >= 20 && parsed <= 50000) return parsed;
+  }
+
+  // 3. Fallback: standalone line with decimal price >= 50.0 (e.g. "1999.0", "599.00")
+  // Avoids confusing sizes <= 60 (like "40.0") or 6-digit style codes without decimals ("221750")
+  const lines = upper.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (/(?:TALLA|SIZE|SZ)/.test(line)) continue;
+    const repairedLine = repairNumericOcrToken(line).replace(/\s+/g, '');
+    const decPrice = repairedLine.match(/^([0-9]{2,5})\.([0-9]{1,2})$/);
+    if (decPrice) {
+      const val = Math.round(Number(`${decPrice[1]}.${decPrice[2]}`));
+      if (val >= 65 && val <= 50000) return val;
+    }
   }
 
   return null;
@@ -200,27 +354,34 @@ export function extractPrice(text: string): number | null {
 export function extractSize(text: string): string {
   const upper = normalizeUpper(text);
 
-  // 1. Explicit TALLA / SIZE label
+  // 1. Explicit TALLA / SIZE label (repairs OCR 40.O -> 40.0, 4O -> 40)
   const explicitMatch = upper.match(
-    /(?:TALLA|TALL|SIZE|SZ|T\s*:)\s*:?\s*(UNITALLA|TALLA\s+UNICA|UNICA|EEG|XXL|2XL|3XL|4XL|E\.?G\.?|X\.?L\.?|CH|M|G|L|S|XS|[0-9]{1,2}(?:\.[05])?)/,
+    /(?:TALLA|TALL|SIZE|SZ|T\.?\s*:)\s*:?\s*(UNITALLA|TALLA\s+UNICA|UNICA|EEG|XXL|2XL|3XL|4XL|E\.?G\.?|X\.?L\.?|CH|M|G|L|S|XS|[0-9OIl]{1,2}(?:[.,][05O])?)/,
   );
   if (explicitMatch) {
     const raw = explicitMatch[1].trim();
-    return /[A-Z]/.test(raw) ? raw.replace(/\./g, '') : raw;
+    if (/[A-Z]/.test(raw) && !/^[0-9OIl.,]+$/.test(raw) && !/^[0-9OIl]{1,2}\.O$/.test(raw)) {
+      return raw.replace(/\./g, '');
+    }
+    const repaired = repairNumericOcrToken(raw);
+    if (/^[0-9]{1,2}(\.[05])?$/.test(repaired)) return repaired;
   }
 
-  // 2. Standalone letter sizes on their own line or clear boundary
   const lines = upper.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // 2. Standalone letter sizes on their own line
   for (const line of lines) {
-    if (/^(UNITALLA|TALLA UNICA|UNICA|EEG|XXL|2XL|3XL|4XL|EG|XL|CH|XS|M|G|S|L)$/.test(line)) {
-      return line;
+    const compact = line.replace(/\./g, '').trim();
+    if (/^(UNITALLA|TALLA UNICA|UNICA|EEG|XXL|2XL|3XL|4XL|EG|XL|CH|XS|M|G|S|L)$/.test(compact)) {
+      return compact;
     }
   }
 
-  // 3. Standalone numeric size line (e.g. "40.0", "48", "28.5") avoiding prices ($) and 4+ digit style codes
+  // 3. Standalone numeric size line (0..60, e.g. "40.0", "48", "28.5") avoiding prices ($)
   for (const line of lines) {
-    if (line.includes('$')) continue;
-    const numMatch = line.match(/^([0-9]{1,2}(?:\.[05])?)$/);
+    if (line.includes('$') || line.includes('§')) continue;
+    const repaired = repairNumericOcrToken(line).replace(/\s+/g, '');
+    const numMatch = repaired.match(/^([0-9]{1,2}(?:\.[05])?)$/);
     if (numMatch) {
       const val = Number(numMatch[1]);
       if (val >= 0 && val <= 60) {
@@ -229,12 +390,17 @@ export function extractSize(text: string): string {
     }
   }
 
-  // 4. Inline token matching letter size or decimal size like 40.0, 24.5
-  const decMatch = upper.match(/(?:^|\s)([1-5]?[0-9]\.[05])(?:\s|$)/);
-  if (decMatch && !upper.includes(`$${decMatch[1]}`)) {
-    return decMatch[1];
+  // 4. Inline decimal size token (1..59.5) not preceded by $
+  const decMatches = [...upper.matchAll(/(?:^|\s)([1-5]?[0-9]\.[05])(?:\s|$)/g)];
+  for (const m of decMatches) {
+    const idx = m.index ?? 0;
+    const before = upper.slice(Math.max(0, idx - 2), idx);
+    if (!before.includes('$') && Number(m[1]) <= 60) {
+      return m[1];
+    }
   }
 
+  // 5. Inline letter size token
   const letterInline = upper.match(/(?:^|\s)(UNITALLA|EEG|XXL|2XL|3XL|EG|XL|CH|XS)(?:\s|$)/);
   if (letterInline) {
     return letterInline[1];
@@ -248,14 +414,24 @@ export function extractHandwrittenNotes(lines: string[], matchedTopLine: string)
   for (const raw of lines) {
     const line = normalizeUpper(raw);
     if (!line || line === matchedTopLine) continue;
-    if (line.includes('$')) continue;
-    // Match short alphanumeric rack/box/handwritten codes like C2, C1, B3, A12, CAJA 2, E1
-    const shortNote = line.match(/^([A-Z]{1,3}\s?-?\s?[0-9]{1,3}|CAJA\s*[0-9]+|ESTANTE\s*[A-Z0-9]+)$/);
-    if (shortNote && !/^(CH|EG|XL|XS|XXL)$/.test(shortNote[1])) {
+    if (line.includes('$') || line.includes('§')) continue;
+    const shortNote = line.match(
+      /^([A-Z]{1,3}\s?-?\s?[0-9]{1,3}|CAJA\s*[0-9]+|ESTANTE\s*[A-Z0-9]+|RACK\s*[A-Z0-9]+)$/,
+    );
+    if (shortNote && !/^(CH|EG|XL|XS|XXL|2XL|3XL|4XL|T[0-9]+)$/.test(shortNote[1])) {
       notes.push(shortNote[1].replace(/\s+/g, ''));
     }
   }
   return notes.join(' | ');
+}
+
+function detectClasificacionHint(upperAll: string): string {
+  if (/\bNIÑAS?\b/.test(upperAll)) return 'NIÑAS';
+  if (/\bNIÑOS?\b/.test(upperAll)) return 'NIÑOS';
+  if (/\bCABALLERO\b|\bHOMBRE\b|\bMEN\b/.test(upperAll)) return 'CABALLERO';
+  if (/\bDAMA\b|\bMUJER\b|\bWOMEN\b|\bFEMENIL\b/.test(upperAll)) return 'DAMA';
+  if (/\bACCESORIOS?\b|\bBOLSA\b|\bMOCHILA\b|\bCINTURON\b/.test(upperAll)) return 'ACCESORIOS';
+  return '';
 }
 
 export function parseTagText(rawText: string, settings: AppSettings): ParsedTagData {
@@ -266,23 +442,33 @@ export function parseTagText(rawText: string, settings: AppSettings): ParsedTagD
 
   const confidenceNotes: string[] = [];
 
-  // Find best candidate for top line "<ESTILO> <COLOR> <ACABADO><MARCA>"
+  // Score candidate lines to locate "<ESTILO> <COLOR> <ACABADO><MARCA>"
   let topLine = '';
   let bestTopScore = -1;
 
   for (const line of lines) {
-    if (line.startsWith('$')) continue;
+    if (line.startsWith('$') || line.startsWith('§')) continue;
+    if (/^(TALLA|SIZE|PRECIO|P\.?V\.?P\.?)\b/.test(line)) continue;
+
     const tokens = line.split(' ').filter(Boolean);
     if (tokens.length < 2) continue;
 
-    let score = tokens.length;
-    const hasKnownColor = KNOWN_COLORS.some((c) => line.includes(` ${c}`) || line.endsWith(c));
-    const hasKnownMaterial = settings.knownMaterials.some((m) => line.includes(normalizeUpper(m)));
-    const hasKnownBrand = settings.knownBrands.some((b) => line.includes(normalizeUpper(b)));
+    let score = Math.min(tokens.length, 4);
+    const hasKnownColor = KNOWN_COLORS.some(
+      (c) => line.includes(` ${c}`) || line.endsWith(c) || fuzzyMatchDictionary(tokens[1] ?? '', [c], 1) !== null,
+    );
+    const hasKnownMaterial = settings.knownMaterials.some((m) =>
+      repairWordOcrNoise(line).includes(stripAccentsExceptEnie(normalizeUpper(m))),
+    );
+    const hasKnownBrand = settings.knownBrands.some((b) =>
+      repairWordOcrNoise(line).includes(stripAccentsExceptEnie(normalizeUpper(b)).replace(/[^A-ZÑ]/g, '')),
+    );
+    // Prefer lines starting with alphanumeric style code (e.g. LIBETY or 221750)
+    if (/^[A-Z0-9]{3,16}$/.test(tokens[0])) score += 3;
+    if (hasKnownColor) score += 6;
+    if (hasKnownMaterial) score += 5;
+    if (hasKnownBrand) score += 5;
 
-    if (hasKnownColor) score += 5;
-    if (hasKnownMaterial) score += 4;
-    if (hasKnownBrand) score += 4;
     if (score > bestTopScore) {
       bestTopScore = score;
       topLine = line;
@@ -290,7 +476,7 @@ export function parseTagText(rawText: string, settings: AppSettings): ParsedTagD
   }
 
   if (!topLine && lines.length > 0) {
-    topLine = lines.find((l) => !l.startsWith('$')) ?? lines[0];
+    topLine = lines.find((l) => !l.startsWith('$') && !l.startsWith('§')) ?? lines[0];
   }
 
   const topParsed = parseTopTagLine(topLine, settings);
@@ -298,10 +484,33 @@ export function parseTagText(rawText: string, settings: AppSettings): ParsedTagD
   const rawSize = extractSize(rawText);
   const observaciones = extractHandwrittenNotes(lines, topLine);
 
-  // Detect sublinea hint anywhere in text
   const upperAll = normalizeUpper(rawText);
   const sublineaHint =
-    settings.knownSublineas.find((sub) => new RegExp(`\\b${normalizeUpper(sub)}\\b`).test(upperAll)) ?? '';
+    settings.knownSublineas.find((sub) =>
+      new RegExp(`\\b${normalizeUpper(sub)}\\b`).test(upperAll),
+    ) ?? '';
+  const clasificacionHint = detectClasificacionHint(upperAll);
+
+  const colorIsKnown = KNOWN_COLORS.includes(topParsed.color);
+  const estiloConf: FieldConfidence =
+    topParsed.estilo.length >= 3 && /^[A-Z0-9-]+$/.test(topParsed.estilo)
+      ? colorIsKnown || topParsed.materialAcabado
+        ? 'high'
+        : 'medium'
+      : 'low';
+  const colorConf: FieldConfidence = colorIsKnown
+    ? 'high'
+    : topParsed.color
+      ? 'medium'
+      : 'low';
+  const matConf: FieldConfidence = topParsed.materialAcabado ? 'high' : 'low';
+  const marcaConf: FieldConfidence = topParsed.marca
+    ? settings.knownBrands.some((b) => normalizeUpper(b) === topParsed.marca)
+      ? 'high'
+      : 'medium'
+    : 'low';
+  const sizeConf: FieldConfidence = rawSize ? 'high' : 'low';
+  const priceConf: FieldConfidence = precioVenta !== null ? 'high' : 'low';
 
   if (!topParsed.estilo) confidenceNotes.push('No se detectó Estilo con claridad');
   if (!topParsed.color) confidenceNotes.push('No se detectó Color con claridad');
@@ -310,6 +519,7 @@ export function parseTagText(rawText: string, settings: AppSettings): ParsedTagD
 
   return {
     rawText,
+    matchedTopLine: topLine,
     estilo: topParsed.estilo,
     color: topParsed.color,
     materialAcabado: topParsed.materialAcabado,
@@ -318,6 +528,119 @@ export function parseTagText(rawText: string, settings: AppSettings): ParsedTagD
     precioVenta,
     observaciones,
     sublineaHint,
+    clasificacionHint,
     confidenceNotes,
+    fieldConfidence: {
+      estilo: estiloConf,
+      color: colorConf,
+      materialAcabado: matConf,
+      marca: marcaConf,
+      rawSize: sizeConf,
+      precioVenta: priceConf,
+    },
+  };
+}
+
+const CONFIDENCE_RANK: Record<FieldConfidence, number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+/**
+ * Combines two OCR passes (e.g. grayscale contrast-stretched + adaptive binarized)
+ * keeping the highest-confidence extracted value per field.
+ */
+export function mergeParsedTagResults(primary: ParsedTagData, secondary: ParsedTagData): ParsedTagData {
+  const pick = <T>(
+    aVal: T,
+    aConf: FieldConfidence,
+    bVal: T,
+    bConf: FieldConfidence,
+    isEmpty: (v: T) => boolean,
+  ): { val: T; conf: FieldConfidence } => {
+    if (isEmpty(aVal) && !isEmpty(bVal)) return { val: bVal, conf: bConf };
+    if (!isEmpty(aVal) && isEmpty(bVal)) return { val: aVal, conf: aConf };
+    if (CONFIDENCE_RANK[bConf] > CONFIDENCE_RANK[aConf] && !isEmpty(bVal)) {
+      return { val: bVal, conf: bConf };
+    }
+    return { val: aVal, conf: aConf };
+  };
+
+  const estilo = pick(
+    primary.estilo,
+    primary.fieldConfidence.estilo,
+    secondary.estilo,
+    secondary.fieldConfidence.estilo,
+    (v) => !v,
+  );
+  const color = pick(
+    primary.color,
+    primary.fieldConfidence.color,
+    secondary.color,
+    secondary.fieldConfidence.color,
+    (v) => !v,
+  );
+  const material = pick(
+    primary.materialAcabado,
+    primary.fieldConfidence.materialAcabado,
+    secondary.materialAcabado,
+    secondary.fieldConfidence.materialAcabado,
+    (v) => !v,
+  );
+  const marca = pick(
+    primary.marca,
+    primary.fieldConfidence.marca,
+    secondary.marca,
+    secondary.fieldConfidence.marca,
+    (v) => !v,
+  );
+  const size = pick(
+    primary.rawSize,
+    primary.fieldConfidence.rawSize,
+    secondary.rawSize,
+    secondary.fieldConfidence.rawSize,
+    (v) => !v,
+  );
+  const price = pick(
+    primary.precioVenta,
+    primary.fieldConfidence.precioVenta,
+    secondary.precioVenta,
+    secondary.fieldConfidence.precioVenta,
+    (v) => v === null,
+  );
+
+  const confidenceNotes: string[] = [];
+  if (!estilo.val) confidenceNotes.push('No se detectó Estilo con claridad');
+  if (!color.val) confidenceNotes.push('No se detectó Color con claridad');
+  if (!size.val) confidenceNotes.push('No se detectó Talla');
+  if (price.val === null) confidenceNotes.push('No se detectó Precio');
+
+  const mergedObs = [primary.observaciones, secondary.observaciones]
+    .flatMap((o) => o.split('|').map((s) => s.trim()).filter(Boolean))
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .join(' | ');
+
+  return {
+    rawText: [primary.rawText.trim(), secondary.rawText.trim()].filter(Boolean).join('\n--- PASS 2 ---\n'),
+    matchedTopLine: primary.matchedTopLine || secondary.matchedTopLine,
+    estilo: estilo.val,
+    color: color.val,
+    materialAcabado: material.val,
+    marca: marca.val,
+    rawSize: size.val,
+    precioVenta: price.val,
+    observaciones: mergedObs,
+    sublineaHint: primary.sublineaHint || secondary.sublineaHint,
+    clasificacionHint: primary.clasificacionHint || secondary.clasificacionHint,
+    confidenceNotes,
+    fieldConfidence: {
+      estilo: estilo.conf,
+      color: color.conf,
+      materialAcabado: material.conf,
+      marca: marca.conf,
+      rawSize: size.conf,
+      precioVenta: price.conf,
+    },
   };
 }

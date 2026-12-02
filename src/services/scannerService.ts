@@ -1,7 +1,11 @@
 import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
-import { createWorker, type Worker } from 'tesseract.js';
-import type { AppSettings } from '../types/inventory';
-import { preprocessTagImageForOcr } from './imageCompressor';
+import { createWorker, PSM, type Worker } from 'tesseract.js';
+import { mergeParsedTagResults, parseTagText } from '../engine/tagParser';
+import type { AppSettings, ParsedTagData } from '../types/inventory';
+import {
+  preprocessTagImageAdaptiveBinary,
+  preprocessTagImageForOcr,
+} from './imageCompressor';
 
 let cachedOcrWorker: Worker | null = null;
 let ocrWorkerInitPromise: Promise<Worker> | null = null;
@@ -44,7 +48,6 @@ export async function prewarmOcrWorker(): Promise<void> {
  * Never persists the barcode in catalog/Excel — only returns the transient string.
  */
 export async function detectBarcodeFromImage(input: Blob | File): Promise<string | null> {
-  // 1. Try native BarcodeDetector first if supported (extremely fast on Android Chrome)
   if ('BarcodeDetector' in globalThis) {
     try {
       const DetectorCtor = (globalThis as unknown as {
@@ -68,7 +71,6 @@ export async function detectBarcodeFromImage(input: Blob | File): Promise<string
     }
   }
 
-  // 2. Fallback to @zxing/browser
   const reader = new BrowserMultiFormatReader();
   const url = URL.createObjectURL(input);
   try {
@@ -143,18 +145,104 @@ export async function recognizeTagTextLocal(
         }
       }
     } catch {
-      // Fallback seamlessly to in-browser Tesseract.js
       onProgress?.(25, 'Servidor local no disponible; usando OCR integrado...');
     }
   }
 
-  onProgress?.(15, 'Preprocesando imagen de etiqueta...');
+  onProgress?.(15, 'Preprocesando imagen (auto-contraste y nitidez)...');
   const enhanced = await preprocessTagImageForOcr(input);
   const worker = await getOcrWorker(onProgress);
-  onProgress?.(60, 'Leyendo texto de etiqueta...');
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+  onProgress?.(55, 'Leyendo etiqueta (Pasada 1)...');
   const {
     data: { text },
   } = await worker.recognize(enhanced);
   onProgress?.(100, 'Lectura completada');
   return text ?? '';
+}
+
+export interface TagExtractionOutcome {
+  parsed: ParsedTagData;
+  passesUsed: 1 | 2;
+  usedLanEndpoint: boolean;
+}
+
+/**
+ * Dual-pass local OCR + structured retail tag extraction:
+ * Pass 1: Contrast-stretched + sharpened image (PSM.AUTO)
+ * Pass 2 (only if fields are missing or low-confidence): Otsu binarized image (PSM.SPARSE_TEXT)
+ */
+export async function extractTagStructuredLocal(
+  input: Blob | File,
+  settings: AppSettings,
+  onProgress?: (pct: number, status: string) => void,
+): Promise<TagExtractionOutcome> {
+  if (settings.useLocalOcrEndpoint && settings.localOcrEndpoint.trim()) {
+    try {
+      onProgress?.(20, 'Consultando OCR en red local...');
+      const form = new FormData();
+      form.append('file', input, 'tag.jpg');
+      const res = await fetch(settings.localOcrEndpoint.trim(), {
+        method: 'POST',
+        body: form,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string; rawText?: string };
+        const text = (data.text ?? data.rawText ?? '').trim();
+        if (text) {
+          onProgress?.(100, 'OCR en red local completado');
+          return {
+            parsed: parseTagText(text, settings),
+            passesUsed: 1,
+            usedLanEndpoint: true,
+          };
+        }
+      }
+    } catch {
+      onProgress?.(20, 'Servidor local no disponible; usando OCR en dispositivo...');
+    }
+  }
+
+  onProgress?.(15, 'Pasada 1: auto-contraste y nitidez...');
+  const pass1Image = await preprocessTagImageForOcr(input);
+  const worker = await getOcrWorker((pct, status) => {
+    onProgress?.(Math.min(55, Math.max(20, Math.round(pct * 0.55))), status);
+  });
+
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
+  onProgress?.(45, 'Pasada 1: extrayendo estilo, color, talla y precio...');
+  const res1 = await worker.recognize(pass1Image);
+  const parsed1 = parseTagText(res1.data.text ?? '', settings);
+
+  const needsSecondPass =
+    !parsed1.estilo ||
+    !parsed1.color ||
+    !parsed1.rawSize ||
+    parsed1.precioVenta === null ||
+    parsed1.fieldConfidence.estilo === 'low' ||
+    parsed1.fieldConfidence.color === 'low';
+
+  if (!needsSecondPass) {
+    onProgress?.(100, 'Extracción completa en 1 pasada');
+    return {
+      parsed: parsed1,
+      passesUsed: 1,
+      usedLanEndpoint: false,
+    };
+  }
+
+  onProgress?.(65, 'Pasada 2: binarización adaptativa (texto disperso)...');
+  const pass2Image = await preprocessTagImageAdaptiveBinary(input);
+  await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+  onProgress?.(85, 'Pasada 2: recuperando campos faltantes...');
+  const res2 = await worker.recognize(pass2Image);
+  const parsed2 = parseTagText(res2.data.text ?? '', settings);
+  const merged = mergeParsedTagResults(parsed1, parsed2);
+
+  onProgress?.(100, 'Extracción dual completada');
+  return {
+    parsed: merged,
+    passesUsed: 2,
+    usedLanEndpoint: false,
+  };
 }

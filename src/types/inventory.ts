@@ -210,8 +210,11 @@ export interface LineaMatchResult {
   reviewReason?: string;
 }
 
+export type FieldConfidence = 'high' | 'medium' | 'low';
+
 export interface ParsedTagData {
   rawText: string;
+  matchedTopLine: string;
   estilo: string;
   color: string;
   materialAcabado: string;
@@ -220,5 +223,14 @@ export interface ParsedTagData {
   precioVenta: number | null;
   observaciones: string;
   sublineaHint: string;
+  clasificacionHint: string;
   confidenceNotes: string[];
+  fieldConfidence: {
+    estilo: FieldConfidence;
+    color: FieldConfidence;
+    materialAcabado: FieldConfidence;
+    marca: FieldConfidence;
+    rawSize: FieldConfidence;
+    precioVenta: FieldConfidence;
+  };
 }
